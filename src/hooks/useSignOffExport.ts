@@ -105,7 +105,7 @@ const C = {
 
 const DEFAULT_FIRM_NAME = 'Singla Vishal & Co.';
 const DEFAULT_CLAIM_SUBJECT = 'Quality GB Pet 300 ML';
-const DEFAULT_REPORT_TITLE = 'Audit Report - Phase V Part 2 Beverage';
+const DEFAULT_REPORT_TITLE = 'Audit Report - Quality GB Pet 300 ML';
 
 const thinSide = { style: 'thin' as ExcelJS.BorderStyle };
 const medSide = { style: 'medium' as ExcelJS.BorderStyle };
@@ -715,8 +715,8 @@ function buildSignSheet(ws: ExcelJS.Worksheet, dist: SignOffDistributor, audit: 
   const A = `${colL(approvedCol)}13`, D = `${colL(valCols[valCols.length - 1])}13`;
   put(ws, 13, approvedCol, approved, { font: fTNR(), v: 'middle', wrap: true, border: frame(13, approvedCol, 'tttt'), numFmt: '#,##0' });
   put(ws, 13, varCol, approved
-    ? f(`(${A}-${D})/${A}`, (approved - alf.totals.vTot) / approved)
-    : f(`IFERROR((${A}-${D})/${A},0)`, 0),
+    ? f(`(${D}-${A})/${A}`, (alf.totals.vTot - approved) / approved)
+    : f(`IFERROR((${D}-${A})/${A},0)`, 0),
     { font: fTNR(), v: 'middle', wrap: true, border: frame(13, varCol, 'tttt'), numFmt: '0.00%' });
 
   // ── Rows 14-15: blank, frame only ──

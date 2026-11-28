@@ -192,6 +192,7 @@ export function MastersModule() {
           // Best fix: ALTER TABLE salesDump ALTER COLUMN quantity TYPE bigint;
           // Meanwhile, we send as a JS number (PostgREST accepts numeric).
           const safeQty = Math.round(totalQty);   // whole units, no decimals
+          const invQtyStr = getColValue(headers, cols, ['InvoiceQty', 'Invoice Qty']);
 
           // Send id explicitly — DB column has no DEFAULT gen_random_uuid() yet.
           // crypto.randomUUID() = 128-bit UUID, zero collision risk at 75k rows.
@@ -214,6 +215,8 @@ export function MastersModule() {
             gst: parseNum(gstStr),
             approxShelfLife: getColValue(headers, cols, ['ApproxShelfLife', 'ShelfLife']),
             standardPack: getColValue(headers, cols, ['StandardPack']),
+            // only sent when the file has an InvoiceQty column (DB needs the invoiceQty column first)
+            ...((assignmentId === 'assignment-2' || /^assignment\s*0*2$/i.test((activeAssignment?.name || '').trim())) && invQtyStr !== '' ? { invoiceQty: parseNum(invQtyStr) } : {}),
           };
         }).filter(Boolean);
 

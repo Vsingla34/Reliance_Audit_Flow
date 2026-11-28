@@ -274,8 +274,10 @@ export function ExecutionModule() {
     }
   };
 
+  // Only a real assignment switch closes the open ticket
+  useEffect(() => { setActiveTicket(null); }, [assignmentId]);
+
   useEffect(() => {
-    setActiveTicket(null);
     fetchData();
     // Realtime: listen for any auditTicket change, then surgically update local state
     // (full fetchData only runs on mount; realtime uses applyTicketPatch pattern)
@@ -311,7 +313,7 @@ export function ExecutionModule() {
         })
       .subscribe();
     return () => { supabase.removeChannel(channel); };
-  }, [profile, assignmentId]);
+  }, [profile?.uid, profile?.role, assignmentId]);   // not the whole `profile` object: it is replaced on every token refresh (e.g. when you come back to the browser tab)
 
   // Restore the previously open ticket (after refresh) once the ticket list is available
   useEffect(() => {
@@ -1306,7 +1308,7 @@ export function ExecutionModule() {
       const remarkCell = `I${rowNum}`;
       ws.getCell(remarkCell).dataValidation = {
         type: 'list',
-        formulae: ['"Sending Invoice,Damaged Bottles/Cans,Label Damage,Packaging Defects,Leakage,Quality Issue"'],
+        formulae: ['"Sending Invoice,Damaged Bottles/Cans,Label Damage,Packaging Defects,Leakage,Quality Issue,Pulpy,Color change,Pulpy & Color change"'],
         showErrorMessage: true,
         errorStyle: 'warning',
         errorTitle: 'Invalid Remark',
@@ -2371,7 +2373,7 @@ ${bFirm}`;
                                 const hasNs = (item.qtyNonSaleable || 0) > 0;
                                 const needsRemark = hasDmg || hasNs;
                                 const dmgOptions = ['Sending Invoice'];
-                                const nsOptions = ['Damaged Bottles/Cans', 'Label Damage', 'Packaging Defects', 'Leakage', 'Quality Issue'];
+                                const nsOptions = ['Damaged Bottles/Cans', 'Label Damage', 'Packaging Defects', 'Leakage', 'Quality Issue', 'Pulpy', 'Color change', 'Pulpy & Color change'];
                                 const options = hasDmg ? dmgOptions : nsOptions;
                                 const missingRemark = needsRemark && !item.remarks;
                                 return (

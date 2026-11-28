@@ -5,7 +5,7 @@ import { Distributor } from '../types';
 import { Download, Upload, Loader2, Search, ShieldAlert, CheckCircle2, Lock, AlertTriangle, FileSpreadsheet, X } from 'lucide-react';
 import { cn, useAuth } from '../App';
 import {
-    RsoAuditLine, RsoDeduction, RsoDumpRow, RsoResult, RsoLinesResult, buildRsoLines, buildRso,
+    RsoAuditLine, RsoDeduction, RsoDumpRow, RsoResult, RsoRow, RsoLinesResult, buildRsoLines, buildRso, buildInvoicePool,
 } from '../rso';
 
 // An audit counts as "completed" once it reached any of these statuses.
@@ -35,12 +35,15 @@ function toIsoDate(raw: any): string {
     return s.slice(0, 10);
 }
 
-interface AnchorSummary { key: string; dists: any[]; total: number; done: number; pending: number; }
+interface AnchorSummary { key: string; dists: any[]; doneDists: any[]; total: number; done: number; pending: number; }
+interface AnchorEntry { anchor: string; rows: RsoRow[]; status: string; total: number; done: number; dumpCount: number; remark: string; }
 
 export function RSOModule() {
     const { profile, activeAssignment } = useAuth();
     const assignmentId = activeAssignment?.id || 'assignment-1';
     const allowed = ['superadmin', 'admin'].includes(profile?.role || '');
+    // Assignment 2 settles on the invoice quantity (assignments get generated ids, so match on the name too)
+    const isAssignment2 = assignmentId === 'assignment-2' || /^assignment\s*0*2$/i.test((activeAssignment?.name || '').trim());
     const lsKey = `rso-deductions-${assignmentId}`;
 
     const [loading, setLoading] = useState(true);
@@ -49,9 +52,12 @@ export function RSOModule() {
     const [deductions, setDeductions] = useState<RsoDeduction[]>([]);
     const [dedMsg, setDedMsg] = useState<string>('');
     const [dedBusy, setDedBusy] = useState(false);
+    const [rsoCount, setRsoCount] = useState<number | null>(null);   // rows in the RSO working table (null = table missing)
+    const [invMsg, setInvMsg] = useState('');
+    const [invBusy, setInvBusy] = useState(false);
     const [selected, setSelected] = useState<string>('');
     const [generating, setGenerating] = useState(false);
-    const [result, setResult] = useState<null | { anchor: string; res: RsoResult; lines: RsoLinesResult; items: number; dumpCount: number; distNames: string[] }>(null);
+    const [result, setResult] = useState<null | { anchor: string; res: RsoResult; lines: RsoLinesResult; items: number; dumpCount: number; distNames: string[]; invoiceNotes?: string[] }>(null);
     const [error, setError] = useState('');
 
     // ── Base data: anchors + audit completion ────────────────────────────────────
@@ -66,8 +72,9 @@ export function RSOModule() {
             const map = new Map<string, any[]>();
             (dists as any[]).forEach(d => { const k = anchorKeyOf(d); if (!k) return; const a = map.get(k) || []; a.push(d); map.set(k, a); });
             const list: AnchorSummary[] = [...map.entries()].map(([key, ds]) => {
-                const done = ds.filter(d => doneDist.has(d.id)).length;
-                return { key, dists: ds, total: ds.length, done, pending: ds.length - done };
+                const doneDists = ds.filter(d => doneDist.has(d.id));
+                const done = doneDists.length;
+                return { key, dists: ds, doneDists, total: ds.length, done, pending: ds.length - done };
             }).sort((a, b) => a.key.localeCompare(b.key));
             setAnchors(list);
         } catch (e: any) {
@@ -86,7 +93,70 @@ export function RSOModule() {
         }
     }, [assignmentId, lsKey]);
 
-    useEffect(() => { loadBase(); loadDeductions(); }, [loadBase, loadDeductions]);
+    const loadRsoCount = useCallback(async () => {
+        const { count, error } = await supabase.from('rsoInvoices').select('id', { count: 'exact', head: true }).eq('assignment_id', assignmentId);
+        setRsoCount(error ? null : (count || 0));
+    }, [assignmentId]);
+
+    useEffect(() => { loadBase(); loadDeductions(); loadRsoCount(); }, [loadBase, loadDeductions, loadRsoCount]);
+
+    const downloadInvoiceTemplate = () => {
+        const csv = 'Billing Document,Billing Type,Billing Date,Invoice Quantity,Sold-to party,Total Billed Value (With GST)\n3550000001,ZCI9,01-06-2026,1500,2000185888,45000.00\n';
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
+        a.download = 'RSO_Working_Invoices_Template.csv'; a.click();
+    };
+
+    const uploadInvoices = async (e: React.ChangeEvent<HTMLInputElement>) => {
+        const input = e.target; const file = input.files?.[0];
+        if (!file) return;
+        setInvBusy(true); setInvMsg('');
+        try {
+            const text = (await file.text()).replace(/^\uFEFF/, '');
+            const parseLine = (line: string) => {
+                const out: string[] = []; let cur = '', q = false;
+                for (let i = 0; i < line.length; i++) {
+                    const ch = line[i];
+                    if (ch === '"') { if (q && line[i + 1] === '"') { cur += '"'; i++; } else q = !q; }
+                    else if (ch === ',' && !q) { out.push(cur.trim()); cur = ''; }
+                    else cur += ch;
+                }
+                out.push(cur.trim()); return out;
+            };
+            const lines = text.split(/\r?\n/).filter(l => l.trim());
+            const norm = (h: string) => h.toLowerCase().replace(/[^a-z]/g, '');
+            const h = parseLine(lines[0] || '').map(norm);
+            const col = (...names: string[]) => h.findIndex(x => names.includes(x));
+            const iDoc = col('billingdocument', 'billingdoc', 'invoiceno', 'invoicenumber'), iType = col('billingtype'),
+                iDate = col('billingdate', 'date'), iQty = col('invoicequantity', 'invoiceqty', 'quantity', 'qty'),
+                iParty = col('soldtoparty', 'soldto', 'distributorcode'), iMat = col('materialno', 'material', 'articlecode', 'itemcode'),
+                iVal = col('totalbilledvaluewithgst', 'totalbilledvalue', 'billedvaluewithgst', 'billedvalue', 'totalvalue', 'value'), iCat = col('category'), iName = col('itemname', 'description');
+            if (iDoc < 0 || iQty < 0 || iParty < 0) throw new Error('Header must include: Billing Document, Billing Type, Billing Date, Invoice Quantity, Sold-to party');
+            const rows: any[] = [];
+            lines.slice(1).forEach(l => {
+                const c = parseLine(l);
+                const doc = c[iDoc], party = c[iParty]; if (!doc || !party) return;
+                rows.push({
+                    assignment_id: assignmentId, billingDocument: doc, billingType: iType >= 0 ? c[iType] || null : null,
+                    billingDate: iDate >= 0 ? (toIsoDate(c[iDate]) || null) : null, invoiceQty: num(c[iQty]), soldToParty: party,
+                    materialNo: iMat >= 0 ? c[iMat] || null : null, billedValue: iVal >= 0 && c[iVal] !== '' ? num(c[iVal]) : null,
+                    category: iCat >= 0 ? c[iCat] || null : null, itemName: iName >= 0 ? c[iName] || null : null,
+                });
+            });
+            if (!rows.length) throw new Error('No valid rows found.');
+            if (!window.confirm(`Replace the RSO working data of this assignment with ${rows.length.toLocaleString('en-IN')} rows from this file?`)) return;
+            const del = await supabase.from('rsoInvoices').delete().eq('assignment_id', assignmentId);
+            if (del.error) throw new Error(del.error.message + ' - run rsoInvoices_table.sql in the Supabase SQL editor first.');
+            for (let i = 0; i < rows.length; i += 1000) {
+                const ins = await supabase.from('rsoInvoices').insert(rows.slice(i, i + 1000));
+                if (ins.error) throw new Error(ins.error.message);
+            }
+            const noMat = rows.filter(r => r.billedValue === null).length;
+            setInvMsg(`${rows.length.toLocaleString('en-IN')} invoice rows saved.` + (noMat ? ` ${noMat} row(s) have no billed value - RSO will use the sales dump rate for those.` : ''));
+            await loadRsoCount();
+        } catch (err: any) { setInvMsg(`Upload failed: ${err.message}`); }
+        finally { setInvBusy(false); input.value = ''; }
+    };
 
     const downloadDeductionTemplate = () => {
         const csv = 'Category,ArticleCode,DeductionPercent\nCSD,,0\nStills,,0\nWater,,0\nEnergy,,0\n';
@@ -133,14 +203,14 @@ export function RSOModule() {
         finally { setDedBusy(false); input.value = ''; }
     };
 
-    // ── Generate RSO for one anchor ───────────────────────────────────────────────
-    const generate = async (a: AnchorSummary) => {
-        setGenerating(true); setError(''); setResult(null);
-        try {
-            const distById = new Map<string, any>(a.dists.map(d => [d.id, d]));
-            const codes = [...new Set(a.dists.map(d => String(d.code).trim()))];
+    // ── RSO of one anchor — uses ONLY the distributors whose audit is completed ─────
+    const computeAnchor = async (a: AnchorSummary) => {
+        {
+            const used = a.doneDists;               // partially audited anchors are calculated from the completed ones
+            const distById = new Map<string, any>(used.map(d => [d.id, d]));
+            const codes = [...new Set(used.map(d => String(d.code).trim()))];
             const tickets = await fetchPaged<any>((f, t) => supabase.from('auditTickets').select('id,distributorId,status')
-                .eq('assignment_id', assignmentId).in('distributorId', a.dists.map(d => d.id)).in('status', COMPLETE_STATUSES).order('id').range(f, t));
+                .eq('assignment_id', assignmentId).in('distributorId', used.map(d => d.id)).in('status', COMPLETE_STATUSES).order('id').range(f, t));
             const ticketDist = new Map<string, any>(tickets.map(t => [t.id, distById.get(t.distributorId)]));
             const ticketIds = tickets.map(t => t.id);
 
@@ -159,6 +229,7 @@ export function RSOModule() {
                 (data || []).forEach((m: any) => { if (m.category) catByArticle[m.itemCode] = m.category; });
             }
 
+            // the stored unit value already includes GST (40%) - nothing is added on top
             const auditLines: RsoAuditLine[] = items.map(it => {
                 const d = ticketDist.get(it.ticketId) || {};
                 const uv = num(it.unitValue);
@@ -167,38 +238,122 @@ export function RSOModule() {
                     distCode: String(d.code || ''), distName: d.name || '', state: d.state || '',
                     article: String(it.articleNumber || ''), brandPack: it.description || '',
                     category: catByArticle[it.articleNumber] || it.category || '',
-                    totalIncl: (qd + qn + qb) * uv, pdValue: qd * uv, expDate: it.expDate || null,
+                    totalIncl: (qd + qn + qb) * uv, pdValue: qd * uv, qty: qd + qn + qb, pdQty: qd, expDate: it.expDate || null,
                 };
             });
 
-            // Sales dump of every distributor under this anchor
-            let dumpRaw: any[] = [];
-            for (let i = 0; i < codes.length; i += 80) {
-                const chunk = codes.slice(i, i + 80);
-                dumpRaw = dumpRaw.concat(await fetchPaged<any>((f, t) => supabase.from('salesDump')
-                    .select('itemCode,itemName,quantity,totalValue,category,billingDate,plant,billingDoc,distributorCode')
-                    .eq('assignment_id', assignmentId).in('distributorCode', chunk).order('id').range(f, t)));
+            const nameByCode = new Map<string, string>(used.map(d => [String(d.code).trim(), d.name]));
+            let dump: RsoDumpRow[] = [];
+            let invoiceNotes: string[] = [];
+            if (isAssignment2) {
+                // Assignment 2: invoices come from the RSO working table (billing document, date, invoice quantity)
+                if (rsoCount === null) throw new Error('The RSO working table does not exist yet - run rsoInvoices_table.sql in the Supabase SQL editor.');
+                if (rsoCount === 0) throw new Error('No RSO working data uploaded yet - upload the invoice sheet in "RSO working data" first.');
+                let raw: any[] = [], merged: any[] = [];
+                for (let i = 0; i < codes.length; i += 80) {
+                    const chunk = codes.slice(i, i + 80);
+                    raw = raw.concat(await fetchPaged<any>((f, t) => supabase.from('rsoInvoices')
+                        .select('billingDocument,billingType,billingDate,invoiceQty,soldToParty,materialNo,billedValue,category,itemName')
+                        .eq('assignment_id', assignmentId).in('soldToParty', chunk).order('id').range(f, t)));
+                    // article + rate come from the (merged) sales dump
+                    merged = merged.concat(await fetchPaged<any>((f, t) => supabase.from('salesDump')
+                        .select('itemCode,itemName,quantity,totalValue,category,plant,billingDoc,distributorCode')
+                        .eq('assignment_id', assignmentId).in('distributorCode', chunk).order('id').range(f, t)));
+                }
+                const built = buildInvoicePool(
+                    raw.map(d => ({
+                        doc: String(d.billingDocument || '').trim(), type: String(d.billingType || ''), date: String(d.billingDate || '').slice(0, 10),
+                        qty: num(d.invoiceQty), party: String(d.soldToParty || '').trim(), materialNo: d.materialNo, billedValue: d.billedValue === null || d.billedValue === undefined ? null : num(d.billedValue),
+                        category: d.category, itemName: d.itemName,
+                    })),
+                    merged.map(d => ({
+                        party: String(d.distributorCode || '').trim(), item: String(d.itemCode || '').trim(), itemName: d.itemName || '',
+                        category: d.category || '', qty: num(d.quantity), value: num(d.totalValue), doc: String(d.billingDoc || '').trim(), plant: d.plant || '',
+                    })),
+                    nameByCode, catByArticle,
+                );
+                dump = built.pool;
+                invoiceNotes = [
+                    built.assumed > 0 ? `${built.assumed} invoice(s) were linked to an article by quantity because their document is merged in the sales dump and the party has several articles.` : '',
+                    built.unmatched > 0 ? `${built.unmatched} invoice(s) skipped - no article/rate found in the sales dump for that party.` : '',
+                    built.returnsSkipped > 0 ? `${built.returnsSkipped} return / credit document(s) (ZR…, negative value) not used as invoices.` : '',
+                ].filter(Boolean);
+            } else {
+                let dumpRaw: any[] = [];
+                for (let i = 0; i < codes.length; i += 80) {
+                    const chunk = codes.slice(i, i + 80);
+                    dumpRaw = dumpRaw.concat(await fetchPaged<any>((f, t) => supabase.from('salesDump')
+                        .select('itemCode,itemName,quantity,totalValue,category,billingDate,plant,billingDoc,distributorCode')
+                        .eq('assignment_id', assignmentId).in('distributorCode', chunk).order('id').range(f, t)));
+                }
+                dump = dumpRaw.map(d => ({
+                    distCode: String(d.distributorCode || '').trim(), distName: nameByCode.get(String(d.distributorCode || '').trim()) || '',
+                    article: String(d.itemCode || ''), itemName: d.itemName || '',
+                    category: d.category || catByArticle[d.itemCode] || '',
+                    qty: num(d.quantity), value: num(d.totalValue), date: toIsoDate(d.billingDate),
+                    plant: d.plant || '', doc: String(d.billingDoc || ''),
+                }));
             }
-            const nameByCode = new Map<string, string>(a.dists.map(d => [String(d.code).trim(), d.name]));
-            const dump: RsoDumpRow[] = dumpRaw.map(d => ({
-                distCode: String(d.distributorCode || '').trim(), distName: nameByCode.get(String(d.distributorCode || '').trim()) || '',
-                article: String(d.itemCode || ''), itemName: d.itemName || '',
-                category: d.category || catByArticle[d.itemCode] || '',
-                qty: num(d.quantity), value: num(d.totalValue), date: toIsoDate(d.billingDate),
-                plant: d.plant || '', doc: String(d.billingDoc || ''),
-            }));
-
             const lines = buildRsoLines(auditLines, deductions, MIN_EXPIRY_YEAR);
-            const res = buildRso(a.key, lines.lines, lines.rsoByLine, dump);
-            setResult({ anchor: a.key, res, lines, items: items.length, dumpCount: dump.length, distNames: a.dists.map(d => d.name) });
-        } catch (e: any) {
-            console.error(e); setError(e.message || 'Failed to generate RSO');
-        } finally { setGenerating(false); }
+            const res = buildRso(a.key, lines.lines, lines.rsoByLine, dump, lines.rsoQtyByLine);
+            return { anchor: a.key, res, lines, items: items.length, dumpCount: dump.length, distNames: used.map(d => d.name), invoiceNotes };
+        }
+    };
+
+    // one anchor, with the preview
+    const generate = async (a: AnchorSummary) => {
+        setGenerating(true); setError(''); setResult(null);
+        try { setResult(await computeAnchor(a)); }
+        catch (e: any) { console.error(e); setError(e.message || 'Failed to generate RSO'); }
+        finally { setGenerating(false); }
+    };
+
+    // "5 of 7 audits done, 2 left"
+    const auditText = (done: number, total: number) =>
+        done === 0 ? `Audit not started - 0 of ${total} audits done, ${total} left`
+            : done < total ? `Partially audited - ${done} of ${total} audits done, ${total - done} left`
+                : `All audits done - ${done} of ${total}`;
+
+    // every anchor whose distributors are ALL audited, in one workbook
+    const [allProgress, setAllProgress] = useState<null | { cur: number; total: number }>(null);
+    const generateAll = async () => {
+        setError('');
+        const complete = anchors.filter(a => a.total > 0 && a.pending === 0);
+        if (!complete.length) { setError('No anchor has all of its distributors audited yet.'); return; }
+        setAllProgress({ cur: 0, total: complete.length });
+        try {
+            const entries: AnchorEntry[] = [];
+            for (let i = 0; i < complete.length; i++) {
+                const a = complete[i];
+                setAllProgress({ cur: i + 1, total: complete.length });
+                const e: AnchorEntry = { anchor: a.key, rows: [], status: '', total: a.total, done: a.done, dumpCount: 0, remark: '' };
+                const prefix = auditText(a.done, a.total) + ' - ';
+                try {
+                    const r = await computeAnchor(a);
+                    e.rows = r.res.rows; e.dumpCount = r.dumpCount;
+                    e.remark = prefix + (r.dumpCount === 0 ? 'No data in sales dump'
+                        : r.res.rows.length === 0 ? 'No RSO lines (no expiry in range)'
+                            : r.res.status === 'Complete' ? 'Complete' : 'Insufficient invoices for settlement');
+                } catch (err: any) { e.remark = prefix + (err.message || 'Failed'); }
+                entries.push(e);
+            }
+            await writeWorkbook(entries, `RSO_All_Parties_${new Date().toISOString().slice(0, 10)}.xlsx`);
+        } catch (e: any) { console.error(e); setError(e.message || 'Failed to generate all-parties RSO'); }
+        finally { setAllProgress(null); }
     };
 
     // ── Excel — identical layout to the "RSO Format" + "RSO status" sheets of RSO_Working.xlsx ──
     const downloadExcel = async () => {
         if (!result) return;
+        const sa = anchors.find(x => x.key === result.anchor);
+        const rsoRemark = result.dumpCount === 0 ? 'No data in sales dump' : result.res.status === 'Complete' ? 'Complete' : 'Insufficient invoices for settlement';
+        await writeWorkbook([{
+            anchor: result.anchor, rows: result.res.rows, total: sa?.total || 0, done: sa?.done || 0, dumpCount: result.dumpCount, status: '',
+            remark: sa ? `${auditText(sa.done, sa.total)} - ${rsoRemark}` : rsoRemark,
+        }], `RSO_${result.anchor.replace(/[^A-Za-z0-9]+/g, '_')}.xlsx`);
+    };
+
+    const writeWorkbook = async (entries: AnchorEntry[], fileName: string) => {
         const ExcelJS = (await import('exceljs')).default;
         const wb = new ExcelJS.Workbook();
         const ws = wb.addWorksheet('RSO Format', { views: [{ state: 'frozen', ySplit: 3, zoomScale: 90 }] });
@@ -214,7 +369,7 @@ export function RSOModule() {
         const thin = { style: 'thin' as const };
         const box = { top: thin, bottom: thin, left: thin, right: thin };
         const ACC = '_ * #,##0.00_ ;_ * \\-#,##0.00_ ;_ * "-"??_ ;_ @_ ';
-        const rows = result.res.rows;
+        const rows = entries.flatMap(e => e.rows);
         const first = 4, last = first + rows.length - 1;
         ['Q', 'S', 'T', 'U', 'V'].forEach(c => {
             const cell = ws.getCell(`${c}2`);
@@ -242,7 +397,7 @@ export function RSOModule() {
             };
             set(1, { formula: `B${n}&J${n}`, result: `${r.custCode}${r.article}` }, cal, 'center');
             set(2, r.custCode, arial, 'left'); set(3, r.anchorName, arial, 'left'); set(4, r.distName, arial, 'left'); set(5, r.state, arial, 'left');
-            set(6, 'Virtual BBD', cal, 'center');
+            set(6, 'Quality', cal, 'center');
             if (noInv) {
                 set(7, { error: '#N/A' }, cal); set(8, { error: '#N/A' }, cal); set(9, { error: '#N/A' }, cal, undefined, 'mm-dd-yy');
             } else {
@@ -270,26 +425,23 @@ export function RSOModule() {
 
         // ── "RSO status" sheet ────────────────────────────────────────────────────────
         const st = wb.addWorksheet('RSO status');
-        ['S. No.', 'Anchor Name', 'Distributor Name', 'Remarks'].forEach((h, i) => {
+        const sheads = ['S. No.', 'Anchor Name', 'Remarks'];
+        sheads.forEach((h, i) => {
             const c = st.getRow(2).getCell(i + 1); c.value = h; c.font = { bold: true, name: 'Calibri', size: 11 }; c.border = box;
             c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFC000' } };
         });
-        const inRso = new Set(rows.map(r => r.distName));
-        const remark = (name: string) => result.dumpCount === 0 ? 'No data in sales dump'
-            : result.res.status === 'Complete' ? 'Complete' : 'Insufficient invoices for settlement';
-        const stNames = result.distNames.filter(n => inRso.has(n) || result.dumpCount === 0);
-        (stNames.length ? stNames : [result.anchor]).forEach((name, i) => {
-            const rr = st.getRow(3 + i);
-            rr.getCell(1).value = i === 0 ? 1 : { formula: `A${2 + i}+1` };
-            rr.getCell(2).value = result.anchor; rr.getCell(3).value = name; rr.getCell(4).value = remark(name);
-            [1, 2, 3, 4].forEach(k => { rr.getCell(k).border = box; });
+        entries.forEach((e, i) => {
+            const r = st.getRow(3 + i);
+            r.getCell(1).value = i === 0 ? 1 : { formula: `A${2 + i}+1` };
+            r.getCell(2).value = e.anchor; r.getCell(3).value = e.remark;
+            sheads.forEach((_, k) => { r.getCell(k + 1).border = box; });
         });
-        [8, 34, 40, 36].forEach((w, i) => { st.getColumn(i + 1).width = w; });
+        [8, 38, 95].forEach((w, i) => { st.getColumn(i + 1).width = w; });
 
         const buf = await wb.xlsx.writeBuffer();
         const a = document.createElement('a');
         a.href = URL.createObjectURL(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
-        a.download = `RSO_${result.anchor.replace(/[^A-Za-z0-9]+/g, '_')}.xlsx`; a.click();
+        a.download = fileName; a.click();
     };
 
     const filtered = useMemo(() => anchors.filter(a => a.key.toLowerCase().includes(search.toLowerCase())), [anchors, search]);
@@ -362,6 +514,42 @@ export function RSOModule() {
                 )}
             </div>
 
+            {/* RSO working data (invoice sheet) */}
+            {isAssignment2 && (
+                <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div>
+                            <h3 className="font-bold text-slate-900">RSO working data (invoices)</h3>
+                            <p className="text-sm text-slate-500">
+                                {rsoCount === null ? 'Table not created yet - run rsoInvoices_table.sql in the Supabase SQL editor.'
+                                    : `${rsoCount.toLocaleString('en-IN')} invoice rows loaded. Columns: Billing Document, Billing Type, Billing Date, Invoice Quantity, Sold-to party, Total Billed Value (With GST).`}
+                            </p>
+                        </div>
+                        <div className="flex gap-2 shrink-0">
+                            <button onClick={downloadInvoiceTemplate} className="flex items-center gap-2 px-4 py-2.5 bg-slate-100 text-slate-700 rounded-xl font-bold text-sm hover:bg-slate-200"><Download size={16} /> Template</button>
+                            <label className={cn('flex items-center gap-2 px-4 py-2.5 bg-slate-900 text-white rounded-xl font-bold text-sm cursor-pointer hover:bg-slate-800', (invBusy || rsoCount === null) && 'opacity-40 pointer-events-none')}>
+                                {invBusy ? <Loader2 size={16} className="animate-spin" /> : <Upload size={16} />} Upload invoices
+                                <input type="file" accept=".csv" className="hidden" onChange={uploadInvoices} />
+                            </label>
+                        </div>
+                    </div>
+                    {invMsg && <p className="text-sm text-slate-700 bg-slate-50 border border-slate-100 rounded-xl px-3 py-2">{invMsg}</p>}
+                </div>
+            )}
+
+            {/* All parties */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                    <h3 className="font-bold text-slate-900">All parties RSO</h3>
+                    <p className="text-sm text-slate-500">One Excel with the RSO of every anchor whose distributors are ALL audited. Anchors with audits still pending are left out.</p>
+                </div>
+                <button disabled={allProgress !== null || loading || !anchors.some(a => a.total > 0 && a.pending === 0)} onClick={generateAll}
+                    className="flex items-center justify-center gap-2 px-5 py-3 bg-slate-900 text-white rounded-xl font-bold hover:bg-slate-800 disabled:opacity-40 active:scale-95 shrink-0">
+                    {allProgress ? <Loader2 size={18} className="animate-spin" /> : <FileSpreadsheet size={18} />}
+                    {allProgress ? `Anchor ${allProgress.cur} of ${allProgress.total}…` : 'Generate All Parties RSO'}
+                </button>
+            </div>
+
             {/* Selected anchor */}
             {sel && (
                 <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
@@ -409,12 +597,13 @@ export function RSOModule() {
                             <div key={k} className="bg-slate-50 rounded-xl p-3"><p className="text-[10px] font-bold uppercase tracking-wide text-slate-400">{k}</p><p className="font-black text-slate-900 text-sm sm:text-base truncate">{v}</p></div>
                         ))}
                     </div>
-                    {(result.lines.skippedOld > 0 || result.lines.skippedNoDate > 0 || result.lines.noDeductionArticles.length > 0 || result.res.balance > 0.01) && (
+                    {(!!result.invoiceNotes?.length || result.lines.skippedOld > 0 || result.lines.skippedNoDate > 0 || result.lines.noDeductionArticles.length > 0 || result.res.balance > 0.01) && (
                         <ul className="text-xs text-amber-800 bg-amber-50 border border-amber-100 rounded-xl px-4 py-3 space-y-1 list-disc list-inside">
+                            {result.invoiceNotes?.map((n, i) => <li key={i}>{n}</li>)}
                             {result.lines.skippedOld > 0 && <li>{result.lines.skippedOld} line(s) skipped — expiry before {MIN_EXPIRY_YEAR}.</li>}
                             {result.lines.skippedNoDate > 0 && <li>{result.lines.skippedNoDate} line(s) skipped — no expiry date.</li>}
                             {result.lines.noDeductionArticles.length > 0 && <li>No deduction % found for {result.lines.noDeductionArticles.length} article(s) — 0% was used.</li>}
-                            {result.res.balance > 0.01 && <li>{inr(result.res.balance)} could not be placed — not enough invoices in the sales dump for this anchor.</li>}
+                            {result.res.balance > 0.01 && <li>{inr(result.res.balance)} could not be placed — the invoices available for this anchor ({isAssignment2 ? 'RSO working data' : 'sales dump'}) do not cover the full RSO quantity.</li>}
                         </ul>
                     )}
                     <div className="overflow-x-auto border border-slate-100 rounded-xl max-h-[420px]">
