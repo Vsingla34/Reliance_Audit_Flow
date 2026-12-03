@@ -29,6 +29,7 @@ export interface RsoDumpRow {
     date: string;          // ISO yyyy-mm-dd
     plant: string;
     doc: string;
+    rate?: number;        // per-unit rate taken from the sales dump (when given it is used instead of value ÷ qty)
 }
 
 export interface RsoDeduction { category?: string; article?: string; pct: number; }
@@ -135,7 +136,7 @@ export function buildRso(
     // Invoice pool: only real sales (positive qty & value). Returns / zero rows are ignored.
     const pool: Inv[] = dump
         .filter(d => d.qty > 0 && d.value > 0)
-        .map(d => ({ ...d, rate: d.value / d.qty, used: 0, usedQty: 0, usedInRows: false }));
+        .map(d => ({ ...d, rate: d.rate && d.rate > 0 ? d.rate : d.value / d.qty, used: 0, usedQty: 0, usedInRows: false }));
     // Preference: largest billed value, then newest, then oldest (stable by doc number).
     const cmp = (a: Inv, b: Inv) =>
         b.value - a.value || (b.date > a.date ? 1 : b.date < a.date ? -1 : 0) || (a.doc > b.doc ? 1 : -1);
@@ -191,20 +192,21 @@ export function buildRso(
             addExcess(k, value);
             continue;
         }
-        // RSO Value (Q) is the AUDITED value (incl. GST). With several invoices the WHOLE audited value sits on the
-        // FIRST invoice row; the next invoice rows carry only a positive Add/Del for what they settle (like the RSO sheet),
-        // so Q + Add/Del = the value actually settled on each invoice.
-        const auditRate = value / qty;
-        const settle = mine.map(m => round2(m.qty * auditRate));
+        // RSO Value (Q) = the ACTUAL audited value (audited qty × audit value incl. GST, less primary damage / deduction).
+        // With several invoices the WHOLE audited value sits on the FIRST invoice row; the next rows carry only the positive
+        // Add/Del they settle. What is settled on each invoice (revised value) is settled qty × that invoice's own rate
+        // (billed value ÷ billed qty of the RSO table), so Revised RSO Value = the billed value of what the invoice covers.
+        const lastRate = mine[mine.length - 1].inv.rate;
+        const settle = mine.map(m => round2(m.qty * m.inv.rate));
         mine.forEach((m, idx) => {
             if (idx === 0) {
-                const notOnFirst = round2(value - settle[0]);          // part of the audited value not settled on invoice 1
+                const notOnFirst = round2(value - settle[0]);                    // part of the audited value not settled on invoice 1
                 rows.push(mkRow(line, m.inv, value, notOnFirst > 0.005 ? -notOnFirst : 0, remQty > 1e-6 ? 'Partially Adjusted' : 'Ok', false));
             } else {
                 rows.push(mkRow(line, m.inv, 0, settle[idx], 'Ok', false));
             }
         });
-        if (remQty > 1e-6) addExcess(k, round2(remQty * auditRate));    // audited qty beyond every invoice → re-place elsewhere
+        if (remQty > 1e-6) addExcess(k, round2(remQty * (value / qty)));     // audited value of the qty beyond every invoice → re-place elsewhere
     }
 
     // ── Step 7 — move the value taken off onto lines with spare invoice quantity ───
@@ -270,29 +272,34 @@ export interface RsoInvoiceRaw {
 }
 export interface RsoMergedDump {
     party: string; item: string; itemName: string; category: string; qty: number; value: number; doc: string; plant: string;
+    rate?: number;         // the stored rate column of the sales dump row
 }
 
 export function buildInvoicePool(
     invoices: RsoInvoiceRaw[], dump: RsoMergedDump[], nameByCode: Map<string, string>, catByArticle: Record<string, string>,
-): { pool: RsoDumpRow[]; assumed: number; unmatched: number; returnsSkipped: number } {
+): { pool: RsoDumpRow[]; assumed: number; unmatched: number; returnsSkipped: number; noValue: number } {
     const out: RsoDumpRow[] = [];
-    let assumed = 0, unmatched = 0, returnsSkipped = 0;
+    let assumed = 0, unmatched = 0, returnsSkipped = 0, noValue = 0;
     const parties = [...new Set(invoices.map(i => i.party))];
     for (const party of parties) {
         // merged article table for this party
-        const mats = new Map<string, { qty: number; value: number; itemName: string; category: string; plant: string; left: number }>();
+        const mats = new Map<string, { qty: number; value: number; itemName: string; category: string; plant: string; left: number; rate: number; rateQty: number }>();
         dump.filter(d => d.party === party && d.qty > 0 && d.value > 0).forEach(d => {
-            const m = mats.get(d.item) || { qty: 0, value: 0, itemName: d.itemName, category: d.category, plant: d.plant, left: 0 };
-            m.qty += d.qty; m.value += d.value; m.left = m.qty; mats.set(d.item, m);
+            const m = mats.get(d.item) || { qty: 0, value: 0, itemName: d.itemName, category: d.category, plant: d.plant, left: 0, rate: 0, rateQty: 0 };
+            m.qty += d.qty; m.value += d.value; m.left = m.qty;
+            const r = d.rate && d.rate > 0 ? d.rate : d.value / d.qty;       // the sales dump's own Rate
+            if (d.qty >= m.rateQty) { m.rate = r; m.rateQty = d.qty; }
+            mats.set(d.item, m);
         });
         const docItem = new Map<string, string>();
-        dump.filter(d => d.party === party && d.doc).forEach(d => docItem.set(d.doc, d.item));
+        const docRate = new Map<string, number>();
+        dump.filter(d => d.party === party && d.doc).forEach(d => { docItem.set(d.doc, d.item); if (d.qty > 0 && d.value > 0) docRate.set(d.doc, d.rate && d.rate > 0 ? d.rate : d.value / d.qty); });
 
         const mine = invoices.filter(i => i.party === party);
-        const push = (i: RsoInvoiceRaw, item: string, value: number, plant: string, itemName: string, category: string) => {
+        const push = (i: RsoInvoiceRaw, item: string, value: number, plant: string, itemName: string, category: string, rate?: number) => {
             out.push({
                 distCode: party, distName: nameByCode.get(party) || '', article: item, itemName,
-                category: category || catByArticle[item] || '', qty: i.qty, value: round2(value), date: i.date, plant, doc: i.doc,
+                category: category || catByArticle[item] || '', qty: i.qty, value: round2(value), date: i.date, plant, doc: i.doc, rate,
             });
         };
         const rest: RsoInvoiceRaw[] = [];
@@ -302,10 +309,12 @@ export function buildInvoicePool(
             if (i.billedValue !== null && i.billedValue !== undefined && i.billedValue <= 0) { returnsSkipped++; continue; }   // credit / price-difference notes (negative value)
             // invoice value: the billed value (incl. GST) of the invoice itself when it is in the RSO working table
             const bv = i.billedValue !== null && i.billedValue !== undefined && i.billedValue > 0 ? i.billedValue : null;
-            if (i.materialNo && bv !== null) { push(i, String(i.materialNo).trim(), bv, '', i.itemName || '', i.category || ''); continue; }
+            // Billed value / qty come from the RSO table; the RATE is the stored Rate of the sales dump table.
+            if (bv === null) { noValue++; continue; }
+            if (i.materialNo) { push(i, String(i.materialNo).trim(), bv, '', i.itemName || '', i.category || ''); continue; }
             const item = docItem.get(i.doc);
             const m = item ? mats.get(item) : undefined;
-            if (item && m) { m.left -= i.qty; push(i, item, bv ?? i.qty * (m.value / m.qty), m.plant, m.itemName, m.category); continue; }
+            if (item && m) { m.left -= i.qty; push(i, item, bv, m.plant, m.itemName, m.category, docRate.get(i.doc) ?? m.rate); continue; }
             rest.push(i);
         }
         // invoices whose own document was merged away in the sales dump
@@ -317,8 +326,8 @@ export function buildInvoicePool(
             const m = mats.get(item)!;
             m.left -= i.qty;
             if (mats.size > 1) assumed++;
-            push(i, item, i.billedValue && i.billedValue > 0 ? i.billedValue : i.qty * (m.value / m.qty), m.plant, m.itemName, m.category);
+            push(i, item, i.billedValue as number, m.plant, m.itemName, m.category, m.rate);
         }
     }
-    return { pool: out, assumed, unmatched, returnsSkipped };
+    return { pool: out, assumed, unmatched, returnsSkipped, noValue };
 }

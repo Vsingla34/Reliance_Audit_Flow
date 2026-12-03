@@ -257,7 +257,7 @@ export function RSOModule() {
                         .eq('assignment_id', assignmentId).in('soldToParty', chunk).order('id').range(f, t)));
                     // article + rate come from the (merged) sales dump
                     merged = merged.concat(await fetchPaged<any>((f, t) => supabase.from('salesDump')
-                        .select('itemCode,itemName,quantity,totalValue,category,plant,billingDoc,distributorCode')
+                        .select('itemCode,itemName,quantity,totalValue,category,plant,billingDoc,distributorCode,rate')
                         .eq('assignment_id', assignmentId).in('distributorCode', chunk).order('id').range(f, t)));
                 }
                 const built = buildInvoicePool(
@@ -268,7 +268,7 @@ export function RSOModule() {
                     })),
                     merged.map(d => ({
                         party: String(d.distributorCode || '').trim(), item: String(d.itemCode || '').trim(), itemName: d.itemName || '',
-                        category: d.category || '', qty: num(d.quantity), value: num(d.totalValue), doc: String(d.billingDoc || '').trim(), plant: d.plant || '',
+                        category: d.category || '', qty: num(d.quantity), value: num(d.totalValue), doc: String(d.billingDoc || '').trim(), plant: d.plant || '', rate: num(d.rate),
                     })),
                     nameByCode, catByArticle,
                 );
@@ -276,6 +276,7 @@ export function RSOModule() {
                 invoiceNotes = [
                     built.assumed > 0 ? `${built.assumed} invoice(s) were linked to an article by quantity because their document is merged in the sales dump and the party has several articles.` : '',
                     built.unmatched > 0 ? `${built.unmatched} invoice(s) skipped - no article/rate found in the sales dump for that party.` : '',
+                    built.noValue > 0 ? `${built.noValue} invoice(s) skipped - no "Total Billed Value" in the RSO working data (an invoice needs its billed value).` : '',
                     built.returnsSkipped > 0 ? `${built.returnsSkipped} return / credit document(s) (ZR…, negative value) not used as invoices.` : '',
                 ].filter(Boolean);
             } else {
@@ -407,7 +408,7 @@ export function RSOModule() {
             set(10, r.article, arial, 'left'); set(11, r.brandPack || null, arial, 'left'); set(12, r.category, arial, 'left');
             set(13, noInv ? 0 : r.billedQty, cal, undefined, noInv ? undefined : '#,##0.000');
             if (noInv) set(14, { error: '#DIV/0!' }, cal);
-            else set(14, { formula: `O${n}/M${n}`, result: r.rate }, cal);
+            else set(14, r.rate, cal);          // plain value - the Rate stored in the sales dump table
             set(15, noInv ? 0 : r.billedValue, cal, undefined, noInv ? undefined : '#,##0.00');
             const p = set(16, { formula: `IFERROR(ROUNDDOWN(Q${n}/N${n},0),0)` }, cal, 'center'); p.fill = orange;
             set(17, r.rsoValue > 0 ? r.rsoValue : null, cal);
